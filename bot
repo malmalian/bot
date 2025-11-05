@@ -1,0 +1,856 @@
+//+------------------------------------------------------------------+
+//|                                            FVG_Auto_Dual_EA.mq5 |
+//|                                  Copyright 2025, Claude AI      |
+//+------------------------------------------------------------------+
+#property copyright "Copyright 2025, Claude AI"
+#property link      ""
+#property version   "1.00"
+
+#include <Trade\Trade.mqh>
+
+//--- Input Parameters
+input double InpRiskPercent = 2.0;           // Risk per trade (%)
+input double InpRewardRisk  = 2.0;           // Risk/Reward ratio
+input int    InpRSIPeriod   = 14;            // RSI Period
+input double InpRSIOversold = 30.0;          // RSI Oversold level
+input double InpRSIOverbought = 70.0;        // RSI Overbought level
+input int    InpTrendPeriod = 50;            // Trend SMA Period
+input int    InpMagicNumber = 123456;        // Magic Number
+
+//--- Global Objects
+CTrade trade;
+
+//--- Enums
+enum Direction
+{
+  DIR_NONE = 0,
+  DIR_BUY  = 1,
+  DIR_SELL = 2
+};
+
+//--- Global Variables
+bool g_active     = false;
+bool g_autoMode   = false;
+Direction g_direction = DIR_NONE;
+datetime g_lastFvgTime = 0;
+datetime g_lastBarTime = 0;
+
+//--- Pending Order State
+struct PendingState
+{
+  bool     active;
+  ulong    ticket1;
+  ulong    ticket2;
+  double   entry1;
+  double   entry2;
+  double   stop;
+  double   volume;
+  Direction direction;
+  datetime fvgTime;
+  bool     adjusted;
+};
+PendingState g_pending;
+
+//--- Position State
+struct PositionState
+{
+  bool     active;
+  ulong    ticket;
+  Direction direction;
+  double   openPrice;
+  double   stopLoss;
+  double   takeProfit;
+  double   volume;
+  bool     breakEvenSet;
+  bool     halfClosed;
+  double   maxProfit;
+};
+PositionState g_position;
+
+//--- Button IDs
+#define BTN_MANUAL  "btn_manual"
+#define BTN_AUTO    "btn_auto"
+#define BTN_STOP    "btn_stop"
+#define BTN_BUY     "btn_buy"
+#define BTN_SELL    "btn_sell"
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                   |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+  trade.SetExpertMagicNumber(InpMagicNumber);
+  trade.SetDeviationInPoints(10);
+  
+  ResetPendingState();
+  ResetPositionState();
+  
+  CreateButtons();
+  
+  g_lastBarTime = iTime(_Symbol, PERIOD_M1, 1);
+  
+  // ✅ Check initial signal in AUTO mode
+  if(g_autoMode)
+  {
+     AutoSignalDetection();
+  }
+  
+  UpdateButtonVisuals();
+  UpdateStatusComment();
+  
+  return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+  ObjectsDeleteAll(0, "btn_");
+  Comment("");
+}
+
+//+------------------------------------------------------------------+
+//| Expert tick function                                             |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+  if(_Period != PERIOD_M1)
+  {
+     Comment("⚠️ Please set chart to M1");
+     return;
+  }
+
+  datetime lastClosed = iTime(_Symbol, PERIOD_M1, 1);
+  bool isNewBar = (lastClosed != 0 && lastClosed != g_lastBarTime);
+  
+  if(isNewBar)
+  {
+     g_lastBarTime = lastClosed;
+     AdjustPendingAfterOneBar();
+     
+     // ✅ Check signal on every new bar in AUTO mode
+     if(g_autoMode)
+     {
+        AutoSignalDetection();
+     }
+  }
+
+  // ✅ Continuous trend reversal check (even without new bar)
+  if(g_autoMode && g_position.active)
+  {
+     static datetime lastReversalCheck = 0;
+     if(TimeCurrent() - lastReversalCheck > 10) // Every 10 seconds
+     {
+        CheckTrendReversal();
+        lastReversalCheck = TimeCurrent();
+     }
+  }
+
+  CheckFileSignal();
+  SyncPositionState();
+  ManageOpenPosition();
+  MonitorPending();
+
+  // Trading logic
+  if(g_active && g_direction != DIR_NONE && !g_pending.active && !g_position.active)
+  {
+     double entry = 0.0;
+     double stop  = 0.0;
+     datetime fvgTime = 0;
+     
+     if(FindLatestFVG((int)g_direction, entry, stop, fvgTime))
+     {
+        if(fvgTime > g_lastFvgTime && PlacePending((int)g_direction, entry, stop, fvgTime))
+           g_lastFvgTime = fvgTime;
+     }
+  }
+
+  UpdateStatusComment();
+}
+
+//+------------------------------------------------------------------+
+//| Chart event handler                                              |
+//+------------------------------------------------------------------+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{
+  if(id != CHARTEVENT_OBJECT_CLICK)
+     return;
+
+  if(sparam == BTN_AUTO)
+  {
+     g_autoMode = true;
+     g_active = true;
+     
+     // ✅ Immediately check signal when AUTO is activated
+     AutoSignalDetection();
+     
+     UpdateButtonVisuals();
+     Print("✅ AUTO mode activated");
+  }
+  else if(sparam == BTN_MANUAL)
+  {
+     g_autoMode = false;
+     g_active = false;
+     UpdateButtonVisuals();
+     Print("✅ MANUAL mode activated");
+  }
+  else if(sparam == BTN_STOP)
+  {
+     g_active = false;
+     g_direction = DIR_NONE;
+     
+     if(g_pending.active)
+     {
+        if(OrderSelect(g_pending.ticket1))
+           trade.OrderDelete(g_pending.ticket1);
+        if(OrderSelect(g_pending.ticket2))
+           trade.OrderDelete(g_pending.ticket2);
+        ResetPendingState();
+     }
+     
+     UpdateButtonVisuals();
+     Print("❌ Bot stopped");
+  }
+  else if(sparam == BTN_BUY)
+  {
+     if(!g_autoMode)
+     {
+        g_direction = DIR_BUY;
+        g_active = true;
+        g_lastFvgTime = 0;
+        UpdateButtonVisuals();
+        Print("📈 Manual BUY signal set");
+     }
+  }
+  else if(sparam == BTN_SELL)
+  {
+     if(!g_autoMode)
+     {
+        g_direction = DIR_SELL;
+        g_active = true;
+        g_lastFvgTime = 0;
+        UpdateButtonVisuals();
+        Print("📉 Manual SELL signal set");
+     }
+  }
+}
+
+//+------------------------------------------------------------------+
+//| Auto Signal Detection (RSI + Trend)                              |
+//+------------------------------------------------------------------+
+void AutoSignalDetection()
+{
+  if(!g_autoMode)
+     return;
+
+  int rsiHandle = iRSI(_Symbol, PERIOD_M1, InpRSIPeriod, PRICE_CLOSE);
+  if(rsiHandle == INVALID_HANDLE)
+  {
+     Print("❌ Failed to create RSI indicator");
+     return;
+  }
+
+  double rsiArray[];
+  ArraySetAsSeries(rsiArray, true);
+  
+  if(CopyBuffer(rsiHandle, 0, 0, 3, rsiArray) < 3)
+  {
+     IndicatorRelease(rsiHandle);
+     return;
+  }
+  
+  double rsi = rsiArray[1];
+  IndicatorRelease(rsiHandle);
+
+  int trendDir = DetectTrendDirection();
+
+  Direction newDirection = DIR_NONE;
+
+  // Buy signal: RSI < 30 + Bullish trend
+  if(rsi < InpRSIOversold && trendDir == DIR_BUY)
+  {
+     newDirection = DIR_BUY;
+  }
+  // Sell signal: RSI > 70 + Bearish trend
+  else if(rsi > InpRSIOverbought && trendDir == DIR_SELL)
+  {
+     newDirection = DIR_SELL;
+  }
+
+  if(newDirection != DIR_NONE && newDirection != g_direction)
+  {
+     g_direction = newDirection;
+     g_active = true;
+     g_lastFvgTime = 0;
+     
+     string dirStr = (newDirection == DIR_BUY) ? "BUY" : "SELL";
+     PrintFormat("✅ AUTO Signal: %s (RSI=%.2f, Trend=%s)", dirStr, rsi, 
+                 (trendDir == DIR_BUY) ? "Bullish" : "Bearish");
+  }
+}
+
+//+------------------------------------------------------------------+
+//| Detect Trend Direction using SMA                                 |
+//+------------------------------------------------------------------+
+int DetectTrendDirection()
+{
+  int smaHandle = iMA(_Symbol, PERIOD_M1, InpTrendPeriod, 0, MODE_SMA, PRICE_CLOSE);
+  if(smaHandle == INVALID_HANDLE)
+     return DIR_NONE;
+
+  double smaArray[];
+  ArraySetAsSeries(smaArray, true);
+  
+  if(CopyBuffer(smaHandle, 0, 0, 3, smaArray) < 3)
+  {
+     IndicatorRelease(smaHandle);
+     return DIR_NONE;
+  }
+
+  double currentSMA = smaArray[1];
+  double prevSMA = smaArray[2];
+  double currentClose = iClose(_Symbol, PERIOD_M1, 1);
+  
+  IndicatorRelease(smaHandle);
+
+  // Bullish: Price above SMA and SMA rising
+  if(currentClose > currentSMA && currentSMA > prevSMA)
+     return DIR_BUY;
+  
+  // Bearish: Price below SMA and SMA falling
+  if(currentClose < currentSMA && currentSMA < prevSMA)
+     return DIR_SELL;
+
+  return DIR_NONE;
+}
+
+//+------------------------------------------------------------------+
+//| Check for Trend Reversal                                         |
+//+------------------------------------------------------------------+
+void CheckTrendReversal()
+{
+  if(!g_autoMode || !g_position.active)
+     return;
+
+  int currentTrend = DetectTrendDirection();
+  
+  if(currentTrend == DIR_NONE)
+     return;
+
+  // If trend is opposite to current position
+  if((g_position.direction == DIR_BUY && currentTrend == DIR_SELL) ||
+     (g_position.direction == DIR_SELL && currentTrend == DIR_BUY))
+  {
+     Print("⚠️ Trend reversal detected - closing positions");
+     CloseAllPositions();
+     
+     g_direction = (Direction)currentTrend;
+     g_active = true;
+     g_lastFvgTime = 0;
+     
+     string newDir = (currentTrend == DIR_BUY) ? "BUY" : "SELL";
+     PrintFormat("🔄 Switched to %s direction", newDir);
+  }
+}
+
+//+------------------------------------------------------------------+
+//| Close All Positions                                              |
+//+------------------------------------------------------------------+
+void CloseAllPositions()
+{
+  for(int i = PositionsTotal() - 1; i >= 0; i--)
+  {
+     ulong ticket = PositionGetTicket(i);
+     if(ticket > 0 && PositionGetInteger(POSITION_MAGIC) == InpMagicNumber)
+     {
+        trade.PositionClose(ticket);
+     }
+  }
+  
+  ResetPositionState();
+}
+
+//+------------------------------------------------------------------+
+//| Check file signal (MANUAL mode only)                             |
+//+------------------------------------------------------------------+
+void CheckFileSignal()
+{
+  if(g_autoMode)
+     return;
+
+  int h = FileOpen("signal.txt", FILE_READ | FILE_TXT | FILE_COMMON);
+  if(h == INVALID_HANDLE)
+     return;
+
+  string content = "";
+  while(!FileIsEnding(h))
+     content += FileReadString(h);
+  FileClose(h);
+
+  StringToUpper(content);
+
+  if(StringFind(content, "BUY") >= 0 && g_direction != DIR_BUY)
+  {
+     g_direction = DIR_BUY;
+     g_active = true;
+     g_lastFvgTime = 0;
+     Print("📂 File signal: BUY");
+  }
+  else if(StringFind(content, "SELL") >= 0 && g_direction != DIR_SELL)
+  {
+     g_direction = DIR_SELL;
+     g_active = true;
+     g_lastFvgTime = 0;
+     Print("📂 File signal: SELL");
+  }
+}
+
+//+------------------------------------------------------------------+
+//| Find Latest FVG                                                  |
+//+------------------------------------------------------------------+
+bool FindLatestFVG(int dir, double &outEntry, double &outStop, datetime &outTime)
+{
+  int startBar = 1;
+  int maxBars = 20;
+
+  for(int i = startBar; i < startBar + maxBars; i++)
+  {
+     double high0 = iHigh(_Symbol, PERIOD_M1, i);
+     double low0  = iLow(_Symbol, PERIOD_M1, i);
+     double high1 = iHigh(_Symbol, PERIOD_M1, i+1);
+     double low1  = iLow(_Symbol, PERIOD_M1, i+1);
+     double high2 = iHigh(_Symbol, PERIOD_M1, i+2);
+     double low2  = iLow(_Symbol, PERIOD_M1, i+2);
+
+     if(high0 <= 0 || low0 <= 0 || high1 <= 0 || low1 <= 0 || high2 <= 0 || low2 <= 0)
+        continue;
+
+     bool isBullishFVG = (dir == DIR_BUY) && (low0 > high2);
+     bool isBearishFVG = (dir == DIR_SELL) && (high0 < low2);
+
+     if(isBullishFVG || isBearishFVG)
+     {
+        datetime barTime = iTime(_Symbol, PERIOD_M1, i);
+        if(barTime <= g_lastFvgTime)
+           continue;
+
+        if(isBullishFVG)
+        {
+           outEntry = high2;
+           outStop  = low1;
+        }
+        else
+        {
+           outEntry = low2;
+           outStop  = high1;
+        }
+
+        outTime = barTime;
+        return true;
+     }
+  }
+
+  return false;
+}
+
+//+------------------------------------------------------------------+
+//| Place Dual Pending Orders                                        |
+//+------------------------------------------------------------------+
+bool PlacePending(int dir, double entry, double stop, datetime fvgTime)
+{
+  double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+  double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+  double stopLevelPoints = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
+  if(stopLevelPoints <= 0)
+     stopLevelPoints = 10 * _Point;
+
+  double entry1 = NormalizePrice(entry);
+  
+  if(dir == DIR_BUY)
+  {
+     double minEntry = ask + stopLevelPoints * 2;
+     if(entry1 <= minEntry)
+        entry1 = minEntry;
+  }
+  else
+  {
+     double maxEntry = bid - stopLevelPoints * 2;
+     if(entry1 >= maxEntry)
+        entry1 = maxEntry;
+  }
+
+  double slPrice = NormalizePrice(stop);
+  double entry2 = NormalizePrice((entry1 + slPrice) / 2.0);
+
+  double riskDist = MathAbs(entry1 - slPrice);
+  if(riskDist < stopLevelPoints * 2)
+  {
+     Print("❌ Risk distance too small");
+     return false;
+  }
+
+  double accountBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+  double riskAmount = accountBalance * (InpRiskPercent / 100.0);
+  
+  double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+  double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+  double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+  
+  double lots = (riskAmount / (riskDist / tickSize * tickValue));
+  lots = MathFloor(lots / lotStep) * lotStep;
+  lots = MathMax(lots, SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN));
+  lots = MathMin(lots, SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX));
+
+  string comment1 = (dir == DIR_BUY) ? "FVG Buy #1" : "FVG Sell #1";
+  string comment2 = (dir == DIR_BUY) ? "FVG Buy #2" : "FVG Sell #2";
+
+  bool result1 = false;
+  bool result2 = false;
+
+  if(dir == DIR_BUY)
+     result1 = trade.BuyLimit(lots, entry1, _Symbol, slPrice, 0.0, 0, 0, comment1);
+  else
+     result1 = trade.SellLimit(lots, entry1, _Symbol, slPrice, 0.0, 0, 0, comment1);
+
+  if(!result1)
+  {
+     PrintFormat("❌ Order #1 failed (%d)", _LastError);
+     return false;
+  }
+
+  ulong ticket1 = trade.ResultOrder();
+
+  if(dir == DIR_BUY)
+     result2 = trade.BuyLimit(lots, entry2, _Symbol, slPrice, 0.0, 0, 0, comment2);
+  else
+     result2 = trade.SellLimit(lots, entry2, _Symbol, slPrice, 0.0, 0, 0, comment2);
+
+  if(!result2)
+  {
+     PrintFormat("❌ Order #2 failed (%d) - delete Order #1", _LastError);
+     trade.OrderDelete(ticket1);
+     return false;
+  }
+
+  ulong ticket2 = trade.ResultOrder();
+
+  g_pending.active = true;
+  g_pending.ticket1 = ticket1;
+  g_pending.ticket2 = ticket2;
+  g_pending.entry1 = entry1;
+  g_pending.entry2 = entry2;
+  g_pending.stop = slPrice;
+  g_pending.volume = lots;
+  g_pending.direction = (Direction)dir;
+  g_pending.fvgTime = fvgTime;
+  g_pending.adjusted = false;
+
+  PrintFormat("✅ Dual orders placed: #1 @ %.5f | #2 @ %.5f | SL %.5f | Vol %.2f", 
+              entry1, entry2, slPrice, lots);
+
+  return true;
+}
+
+//+------------------------------------------------------------------+
+//| Adjust Pending After One Bar                                     |
+//+------------------------------------------------------------------+
+void AdjustPendingAfterOneBar()
+{
+  if(!g_pending.active || g_pending.adjusted)
+     return;
+     
+  if(g_lastBarTime <= g_pending.fvgTime)
+     return;
+
+  // ✅ FIX: If position is open, just close pending orders
+  if(g_position.active)
+  {
+     bool order1Exists = OrderSelect(g_pending.ticket1);
+     bool order2Exists = OrderSelect(g_pending.ticket2);
+     
+     if(order1Exists)
+        trade.OrderDelete(g_pending.ticket1);
+     if(order2Exists)
+        trade.OrderDelete(g_pending.ticket2);
+        
+     ResetPendingState();
+     return;
+  }
+
+  bool order1Exists = OrderSelect(g_pending.ticket1);
+  bool order2Exists = OrderSelect(g_pending.ticket2);
+
+  if(!order1Exists && !order2Exists)
+  {
+     ResetPendingState();
+     return;
+  }
+
+  double stopLevelPoints = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
+  if(stopLevelPoints <= 0)
+     stopLevelPoints = 10 * _Point;
+
+  double originalRisk = MathAbs(g_pending.entry1 - g_pending.stop);
+  
+  double candleEntry = 0.0;
+  if(g_pending.direction == DIR_BUY)
+     candleEntry = iLow(_Symbol, PERIOD_M1, 1);
+  else
+     candleEntry = iHigh(_Symbol, PERIOD_M1, 1);
+  
+  if(candleEntry <= 0.0)
+  {
+     Print("❌ Failed to get candle data");
+     return;
+  }
+
+  double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+  double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+  
+  double newEntry1 = candleEntry;
+  
+  if(g_pending.direction == DIR_BUY)
+  {
+     double minEntry = ask + stopLevelPoints * 2;
+     if(newEntry1 <= minEntry)
+        newEntry1 = minEntry;
+  }
+  else
+  {
+     double maxEntry = bid - stopLevelPoints * 2;
+     if(newEntry1 >= maxEntry)
+        newEntry1 = maxEntry;
+  }
+  
+  newEntry1 = NormalizePrice(newEntry1);
+  double newStop = 0.0;
+  
+  if(g_pending.direction == DIR_BUY)
+     newStop = NormalizePrice(newEntry1 - originalRisk);
+  else
+     newStop = NormalizePrice(newEntry1 + originalRisk);
+
+  double newEntry2 = NormalizePrice((newEntry1 + newStop) / 2.0);
+
+  if(order1Exists)
+     trade.OrderDelete(g_pending.ticket1);
+  if(order2Exists)
+     trade.OrderDelete(g_pending.ticket2);
+
+  string comment1 = (g_pending.direction == DIR_BUY) ? "FVG Buy #1 (Adj)" : "FVG Sell #1 (Adj)";
+  string comment2 = (g_pending.direction == DIR_BUY) ? "FVG Buy #2 (Adj)" : "FVG Sell #2 (Adj)";
+
+  bool result1 = false;
+  bool result2 = false;
+
+  if(g_pending.direction == DIR_BUY)
+     result1 = trade.BuyLimit(g_pending.volume, newEntry1, _Symbol, newStop, 0.0, 0, 0, comment1);
+  else
+     result1 = trade.SellLimit(g_pending.volume, newEntry1, _Symbol, newStop, 0.0, 0, 0, comment1);
+
+  if(!result1)
+  {
+     PrintFormat("❌ Adjust Order #1 failed (%d)", _LastError);
+     ResetPendingState();
+     return;
+  }
+
+  ulong newTicket1 = trade.ResultOrder();
+
+  if(g_pending.direction == DIR_BUY)
+     result2 = trade.BuyLimit(g_pending.volume, newEntry2, _Symbol, newStop, 0.0, 0, 0, comment2);
+  else
+     result2 = trade.SellLimit(g_pending.volume, newEntry2, _Symbol, newStop, 0.0, 0, 0, comment2);
+
+  if(!result2)
+  {
+     PrintFormat("❌ Adjust Order #2 failed (%d) - delete Order #1", _LastError);
+     trade.OrderDelete(newTicket1);
+     ResetPendingState();
+     return;
+  }
+
+  ulong newTicket2 = trade.ResultOrder();
+
+  g_pending.ticket1  = newTicket1;
+  g_pending.ticket2  = newTicket2;
+  g_pending.entry1   = newEntry1;
+  g_pending.entry2   = newEntry2;
+  g_pending.stop     = newStop;
+  g_pending.adjusted = true;
+
+  PrintFormat("✅ Orders adjusted: #1 @ %.5f | #2 @ %.5f | SL %.5f", newEntry1, newEntry2, newStop);
+}
+
+//+------------------------------------------------------------------+
+//| Monitor Pending Orders                                           |
+//+------------------------------------------------------------------+
+void MonitorPending()
+{
+  if(!g_pending.active)
+     return;
+
+  bool order1Exists = OrderSelect(g_pending.ticket1);
+  bool order2Exists = OrderSelect(g_pending.ticket2);
+
+  if(!order1Exists && !order2Exists)
+  {
+     ResetPendingState();
+  }
+}
+
+//+------------------------------------------------------------------+
+//| Sync Position State                                              |
+//+------------------------------------------------------------------+
+void SyncPositionState()
+{
+  if(!g_position.active)
+  {
+     for(int i = 0; i < PositionsTotal(); i++)
+     {
+        ulong ticket = PositionGetTicket(i);
+        if(ticket <= 0)
+           continue;
+
+        if(PositionGetInteger(POSITION_MAGIC) != InpMagicNumber)
+           continue;
+
+        g_position.active      = true;
+        g_position.ticket      = ticket;
+        g_position.direction   = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? DIR_BUY : DIR_SELL;
+        g_position.openPrice   = PositionGetDouble(POSITION_PRICE_OPEN);
+        g_position.stopLoss    = PositionGetDouble(POSITION_SL);
+        g_position.takeProfit  = PositionGetDouble(POSITION_TP);
+        g_position.volume      = PositionGetDouble(POSITION_VOLUME);
+        g_position.breakEvenSet = false;
+        g_position.halfClosed  = false;
+        g_position.maxProfit   = 0.0;
+
+        Print("✅ Position detected and synced");
+        return;
+     }
+  }
+  else
+  {
+     if(!PositionSelectByTicket(g_position.ticket))
+     {
+        Print("✅ Position closed");
+        ResetPositionState();
+     }
+  }
+}
+
+//+------------------------------------------------------------------+
+//| Manage Open Position                                             |
+//+------------------------------------------------------------------+
+void ManageOpenPosition()
+{
+  if(!g_position.active)
+     return;
+
+  if(!PositionSelectByTicket(g_position.ticket))
+  {
+     ResetPositionState();
+     return;
+  }
+
+  double currentPrice = (g_position.direction == DIR_BUY) ? 
+                        SymbolInfoDouble(_Symbol, SYMBOL_BID) : 
+                        SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+  double riskDist = MathAbs(g_position.openPrice - g_position.stopLoss);
+  double profit = (g_position.direction == DIR_BUY) ? 
+                  (currentPrice - g_position.openPrice) : 
+                  (g_position.openPrice - currentPrice);
+
+  if(profit > g_position.maxProfit)
+     g_position.maxProfit = profit;
+
+  // Breakeven at 1R
+  if(!g_position.breakEvenSet && profit >= riskDist * 1.0)
+  {
+     double newSL = g_position.openPrice;
+     if(trade.PositionModify(g_position.ticket, newSL, g_position.takeProfit))
+     {
+        g_position.stopLoss = newSL;
+        g_position.breakEvenSet = true;
+        Print("✅ Breakeven set at entry");
+     }
+  }
+
+  // Close 50% at 2R
+  if(!g_position.halfClosed && profit >= riskDist * InpRewardRisk)
+  {
+     double halfVol = g_position.volume / 2.0;
+     double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+     halfVol = MathFloor(halfVol / lotStep) * lotStep;
+
+     if(halfVol >= SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN))
+     {
+        if(trade.PositionClosePartial(g_position.ticket, halfVol))
+        {
+           g_position.halfClosed = true;
+           g_position.volume -= halfVol;
+           Print("✅ 50% closed at 2R");
+           
+           // Lock profit
+           double lockedSL = 0.0;
+           if(g_position.direction == DIR_BUY)
+              lockedSL = g_position.openPrice + riskDist * 1.5;
+           else
+              lockedSL = g_position.openPrice - riskDist * 1.5;
+
+           trade.PositionModify(g_position.ticket, lockedSL, g_position.takeProfit);
+           g_position.stopLoss = lockedSL;
+        }
+     }
+  }
+
+  // Trail stop after 2R
+  if(g_position.halfClosed)
+  {
+     double trailDist = riskDist * 0.5;
+     double newSL = 0.0;
+
+     if(g_position.direction == DIR_BUY)
+        newSL = currentPrice - trailDist;
+     else
+        newSL = currentPrice + trailDist;
+
+     if((g_position.direction == DIR_BUY && newSL > g_position.stopLoss) ||
+        (g_position.direction == DIR_SELL && newSL < g_position.stopLoss))
+     {
+        if(trade.PositionModify(g_position.ticket, newSL, g_position.takeProfit))
+           g_position.stopLoss = newSL;
+     }
+  }
+}
+
+//+------------------------------------------------------------------+
+//| Create UI Buttons                                                |
+//+------------------------------------------------------------------+
+void CreateButtons()
+{
+  int x = 20;
+  int y = 50;
+  int w = 100;
+  int h = 30;
+  int gap = 10;
+
+  CreateButton(BTN_MANUAL, x, y, w, h, "MANUAL");
+  CreateButton(BTN_AUTO, x + w + gap, y, w, h, "AUTO");
+  CreateButton(BTN_STOP, x + 2*(w + gap), y, w, h, "STOP");
+
+  y += h + gap + 10;
+  CreateButton(BTN_BUY, x, y, w, h, "BUY");
+  CreateButton(BTN_SELL, x + w + gap, y, w, h, "SELL");
+}
+
+//+------------------------------------------------------------------+
+//| Create Single Button                                             |
+//+------------------------------------------------------------------+
+void CreateButton(string name, int x, int y, int w, int h, string text)
+{
+  ObjectCreate(0, name, OBJ_
